@@ -169,8 +169,13 @@ eng_banner() {
 # 硬编码容器名会在换 provider 后集体失效。让 compose 自己回答最稳。
 # 用法： cid litellm   →   容器 ID（找不到则空）
 eng_cid() {
-  local svc="$1"
-  # ${FILES[@]+...} 而不是 ${FILES[@]:-}：set -u 下前者在变量未定义时展开为"无参数"，
-  # 后者会展开成一个空字符串，compose 会把它当文件名而报错。
-  $COMPOSE ${FILES[@]+"${FILES[@]}"} ps -q "$svc" 2>/dev/null | head -1
+  local svc="$1" cid=""
+  cid=$($COMPOSE ${FILES[@]+"${FILES[@]}"} ps -q "$svc" 2>/dev/null | grep -E '^[0-9a-f]{12,64}$' | head -1 || true)
+  if [[ -z "$cid" ]]; then
+    cid=$($CE ps -aq --filter "label=com.docker.compose.service=${svc}" 2>/dev/null | head -1 || true)
+  fi
+  if [[ -z "$cid" ]]; then
+    cid=$($CE ps -aq --filter "name=${svc}" 2>/dev/null | head -1 || true)
+  fi
+  printf '%s' "$cid"
 }
