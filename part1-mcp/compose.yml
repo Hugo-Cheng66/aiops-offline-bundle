@@ -1,0 +1,300 @@
+# =============================================================================
+# Part 1: Standalone MCP + sync-worker Stack (Independent of LiteLLM / Open WebUI)
+#
+# Project name: aiops-mcp (zero collision with existing LiteLLM / Open WebUI stacks)
+# Services:
+#   - mcp-caddy    : Dedicated HTTPS + Bearer auth gateway (default host port 9443)
+#   - mcp-postgres : Dedicated PostgreSQL 16 for aiops asset_cache ONLY
+#   - glpi-mcp     : Read-only GLPI 12 MCP server (Streamable HTTP, RO DB role)
+#   - sync-worker  : Independent GLPI 12 relational sync worker (RW DB role, :9101/metrics)
+#   - wazuh-mcp    : Optional (--profile wazuh)
+#   - mcp-redis    : Optional (--profile wazuh, only needed by wazuh-mcp)
+#
+# Usage:
+#   bash scripts/deploy-mcp.sh
+# =============================================================================
+name: aiops-mcp
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-restart: &restart unless-stopped
+
+services:
+  mcp-caddy:
+    image: caddy:2.8.4-alpine
+    restart: *restart
+    logging: *default-logging
+    ports:
+      - "${MCP_HTTPS_BIND:-0.0.0.0}:${MCP_HTTPS_PORT:-9443}:8443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/certs:/etc/caddy/certs:ro
+      - mcp_caddy_data:/data
+      - mcp_caddy_config:/config
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      GLPI_MCP_GATEWAY_TOKEN: ${GLPI_MCP_GATEWAY_TOKEN}
+      ACME_EMAIL: ${ACME_EMAIL:-ops@aiops-mcp.local}
+    networks:
+      - mcp_edge
+      - mcp_gw
+      - mcp_wazuh
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 256M }
+        reservations: { cpus: "0.1", memory: 64M }
+
+  mcp-postgres:
+    image: postgres:16.4-alpine
+    restart: *restart
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: aiops_admin
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_DB: postgres
+      PGDATA: /var/lib/postgresql/data/pgdata
+      SYNC_WORKER_DB_PASSWORD: ${SYNC_WORKER_DB_PASSWORD}
+      GLPI_MCP_DB_PASSWORD: ${GLPI_MCP_DB_PASSWORD}
+      PG_MONITOR_PASSWORD: ${PG_MONITOR_PASSWORD}
+    volumes:
+      - mcp_pg_data:/var/lib/postgresql/data
+      - ./scripts/init-mcp-db.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+      - ./scripts/init-schema.sh:/docker-entrypoint-initdb.d/15-schema.sh:ro
+      - ./scripts/init-aiops-grants.sh:/docker-entrypoint-initdb.d/30-aiops.sh:ro
+      - ./scripts/10-init-mcp.sql:/opt/init/10-init-mcp.sql:ro
+      - ./scripts/10-schema.sql:/opt/init/10-schema.sql:ro
+      - ./scripts/init-postgres-aiops.sql:/opt/init/20-aiops.sql:ro
+    networks:
+      - mcp_data
+      - mcp_pg_glpi
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d postgres &&
+          psql -U $${POSTGRES_USER} -d postgres -tAc
+          "SELECT 1 FROM pg_database WHERE datname='aiops'" | grep -q 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    deploy:
+      resources:
+        limits: { cpus: "2.0", memory: 3G }
+    shm_size: 256m
+
+  sync-worker:
+    build:
+      context: ${GLPI_MCP_SRC:-../../../glpi-asset-mcp}
+      dockerfile: Dockerfile
+    image: glpi-asset-mcp:0.2.0
+    command: ["python", "-m", "glpi_asset_mcp.sync_worker"]
+    restart: *restart
+    logging: *default-logging
+    stop_grace_period: 30s
+    depends_on:
+      mcp-postgres:
+        condition: service_healthy
+    env_file:
+      - ./env/glpi-mcp.env
+    environment:
+      ASSET_CACHE_DSN: postgresql://glpi_sync:${SYNC_WORKER_DB_PASSWORD}@mcp-postgres:5432/aiops
+      SYNC_INTERVAL_SECONDS: "${SYNC_INTERVAL_SECONDS:-1800}"
+      SYNC_SOFTWARE_INTERVAL_SECONDS: "${SYNC_SOFTWARE_INTERVAL_SECONDS:-7200}"
+      SYNC_RELATIONAL_BATCH_SIZE: "${SYNC_RELATIONAL_BATCH_SIZE:-2000}"
+      SYNC_BATCH_SIZE: "200"
+      SYNC_BATCH_SLEEP: "2"
+      SYNC_SLEEP_SECONDS: "2"
+      SYNC_MAX_BACKOFF_SECONDS: "300"
+      SYNC_RATE_LIMIT_BACKOFF_BASE_SECONDS: "30"
+      SYNC_RATE_LIMIT_MAX_CONSECUTIVE: "3"
+      SYNC_METRICS_PORT: "9101"
+      GLPI_REPORTS_DIR: /reports
+      GLPI_CA_BUNDLE: ${GLPI_CA_BUNDLE:-}
+      GLPI_VERIFY_SSL: ${GLPI_VERIFY_SSL:-true}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ${GLPI_REPORTS_HOST_PATH:-./volumes/glpi-reports}:/reports
+      - ./ca:/opt/ca:ro
+    networks:
+      - mcp_data
+    extra_hosts:
+      - "${GLPI_HOST_NAME:-glpi}:${GLPI_HOST_IP:-host-gateway}"
+    ports:
+      - "127.0.0.1:${SYNC_METRICS_HOST_PORT:-9101}:9101"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import socket; s=socket.create_connection(('mcp-postgres',5432),3); s.close()\""]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1G }
+
+  glpi-mcp:
+    build:
+      context: ${GLPI_MCP_SRC:-../../../glpi-asset-mcp}
+      dockerfile: Dockerfile
+    image: glpi-asset-mcp:0.2.0
+    restart: *restart
+    logging: *default-logging
+    depends_on:
+      mcp-postgres:
+        condition: service_healthy
+    env_file:
+      - ./env/glpi-mcp.env
+    environment:
+      GLPI_REPORTS_DIR: /reports
+      GLPI_REPORT_RETENTION_SECONDS: "86400"
+      GLPI_REQUEST_TIMEOUT_SECONDS: "60"
+      GLPI_CA_BUNDLE: ${GLPI_CA_BUNDLE:-}
+      GLPI_VERIFY_SSL: ${GLPI_VERIFY_SSL:-true}
+      ASSET_CACHE_DSN_RO: postgresql://glpi_mcp:${GLPI_MCP_DB_PASSWORD}@mcp-postgres:5432/aiops
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ${GLPI_REPORTS_HOST_PATH:-./volumes/glpi-reports}:/reports
+      - ./ca:/opt/ca:ro
+    networks:
+      - mcp_gw
+      - mcp_pg_glpi
+      - mcp_egress
+    extra_hosts:
+      - "${GLPI_HOST_NAME:-glpi}:${GLPI_HOST_IP:-host-gateway}"
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import http.client as h,sys; c=h.HTTPConnection('127.0.0.1',8000,timeout=4); c.request('GET','/mcp'); sys.exit(0 if c.getresponse().status<500 else 1)\""]
+      interval: 30s
+      timeout: 6s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 1G }
+
+  # Optional: enable with --profile wazuh when Wazuh credentials are configured
+  mcp-redis:
+    profiles: ["wazuh"]
+    image: redis:7.4.1-alpine
+    restart: *restart
+    logging: *default-logging
+    command: >
+      redis-server
+      --requirepass ${MCP_REDIS_PASSWORD}
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - mcp_redis_data:/data
+    networks:
+      - mcp_wazuh
+    environment:
+      MCP_REDIS_PASSWORD: ${MCP_REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$MCP_REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 384M }
+
+  wazuh-mcp:
+    profiles: ["wazuh"]
+    image: ghcr.io/gensecaihq/wazuh-mcp-server:5.0.0
+    restart: *restart
+    logging: *default-logging
+    depends_on:
+      mcp-redis:
+        condition: service_healthy
+    env_file:
+      - ./env/wazuh-mcp.env
+    environment:
+      ENVIRONMENT: production
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: "3000"
+      AUTH_MODE: bearer
+      REDIS_URL: redis://:${MCP_REDIS_PASSWORD}@mcp-redis:6379/1
+      TRUSTED_PROXIES: 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+      WAZUH_ALLOW_SELF_SIGNED: "false"
+      WAZUH_REQUIRE_ACTION_CONFIRMATION: "true"
+      WAZUH_ALLOW_MANAGER_AR: "false"
+      WAZUH_ALLOW_FLEET_AR: "false"
+      MAX_TOOL_RESPONSE_CHARS: "60000"
+      MAX_ALERTS_PER_QUERY: "200"
+      RATE_LIMIT_REQUESTS: "60"
+      RATE_LIMIT_WINDOW: "60"
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./caddy/certs/internal-ca.crt:/etc/ssl/certs/wazuh-ca.crt:ro
+    networks:
+      - mcp_wazuh
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:3000/health',timeout=4).status==200 else 1)\""]
+      interval: 20s
+      timeout: 6s
+      retries: 8
+      start_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    user: "1000:1000"
+    deploy:
+      resources:
+        limits: { cpus: "1.5", memory: 1G }
+
+volumes:
+  mcp_caddy_data:
+  mcp_caddy_config:
+  mcp_pg_data:
+  mcp_redis_data:
+
+networks:
+  mcp_edge:
+    name: aiops_mcp_edge
+    driver: bridge
+  # Strictly 2 members: mcp-caddy + glpi-mcp (no bypass of Bearer auth)
+  mcp_gw:
+    name: aiops_mcp_gw
+    driver: bridge
+    internal: true
+  # Strictly 2 members: mcp-postgres + glpi-mcp (cuts data net from MCP :8000)
+  mcp_pg_glpi:
+    name: aiops_mcp_pg_glpi
+    driver: bridge
+    internal: true
+  # sync-worker <-> mcp-postgres + outbound to external GLPI
+  mcp_data:
+    name: aiops_mcp_data
+    driver: bridge
+    internal: false
+  # Single-member outbound net for glpi-mcp live /status & asset_full_details
+  mcp_egress:
+    name: aiops_mcp_egress
+    driver: bridge
+    internal: false
+  # Optional Wazuh MCP + mcp-redis + mcp-caddy
+  mcp_wazuh:
+    name: aiops_mcp_wazuh
+    driver: bridge
+    internal: false

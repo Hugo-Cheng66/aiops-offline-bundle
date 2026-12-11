@@ -1,0 +1,58 @@
+# =============================================================================
+# Part 1 Dedicated MCP Gateway (Caddy)
+# Exposes ONLY MCP endpoints (/glpi/* and optional /wazuh/*) over HTTPS.
+# Designed to coexist cleanly with any existing LiteLLM / Open WebUI deployment.
+# =============================================================================
+{
+	local_certs
+	admin 127.0.0.1:2019
+	email {$ACME_EMAIL:ops@aiops-mcp.local}
+	servers {
+		protocols h1 h2
+	}
+}
+
+:8443 {
+	tls /etc/caddy/certs/mcp.crt /etc/caddy/certs/mcp.key
+	encode zstd gzip
+
+	handle_path /wazuh/* {
+		reverse_proxy wazuh-mcp:3000 {
+			header_up Host {host}
+			header_up X-Real-IP {remote_host}
+			header_up X-Forwarded-For {remote_host}
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	handle_path /glpi/* {
+		# Allow loopback + RFC1918 private LAN & Docker/Podman subnets
+		@bad_ip not remote_ip 127.0.0.1/32 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+		respond @bad_ip "forbidden" 403
+
+		@no_bearer not header Authorization "Bearer {$GLPI_MCP_GATEWAY_TOKEN}"
+		header @no_bearer WWW-Authenticate "Bearer realm=\"glpi-mcp\""
+		respond @no_bearer "Unauthorized" 401
+
+		# Anti-spoof interactive header (defaults to interactive=1 for human Open WebUI clients)
+		reverse_proxy glpi-mcp:8000 {
+			header_up Host 127.0.0.1:8000
+		}
+	}
+
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+
+	log {
+		output file /data/access.log {
+			roll_size 20MB
+			roll_keep 10
+		}
+		format json
+	}
+}

@@ -1,0 +1,12 @@
+# Never commit generated secrets, certs, CAs, or runtime volumes
+.env
+**/.env
+**/env/*.env
+!**/env/*.env.example
+**/caddy/certs/
+**/ca/*.crt
+**/ca/*.pem
+**/volumes/
+**/images/
+*.key
+*.pem

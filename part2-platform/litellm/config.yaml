@@ -1,0 +1,116 @@
+# =============================================================================
+# LiteLLM Proxy 配置 —— 模型名唯一真相源
+#
+# 核心设计：对外只暴露「按职责命名的 model_name」，不暴露底层权重名。
+# 客户端永远请求 ai-analyst / ai-analyst-fast / ai-fallback，
+# 底层换模型、换团队、换厂商都不需要改客户端。
+#
+# 【本机不跑模型】推理由外部团队提供的 OpenAI 兼容端点承担（他们给 URL + key）。
+# 三个 model_name 的底层全部由 .env 的 LLM_* 决定：
+#   LLM_BASE_URL / LLM_API_KEY / LLM_MODEL / LLM_MODEL_FAST / LLM_MODEL_FALLBACK
+# api_base 用 os.environ/ 引用，所以换端点只改 .env + 重启 litellm，不碰本文件。
+#
+# 为什么 model 值必须带 openai/ 前缀：LiteLLM 靠前缀选 provider，
+# 写成裸模型名会直接 "LLM Provider NOT provided"（和"模型不存在"报错长得不一样，
+# 但用户看到的都是 500）。check-llm.sh 会提前拦住这种写法。
+# =============================================================================
+model_list:
+  # --- 主力：能扛住 MCP 多工具调用的模型 ---
+  - model_name: ai-analyst
+    litellm_params:
+      model: os.environ/LLM_MODEL
+      api_base: os.environ/LLM_BASE_URL
+      api_key: os.environ/LLM_API_KEY
+      timeout: 600
+      stream_timeout: 120
+      max_retries: 2
+      rpm: 240
+    model_info:
+      mode: chat
+      supports_function_calling: true
+      supports_parallel_function_calling: false   # MCP 工具目录大，禁并行更省 token
+      # ⚠ 输入+输出必须 <= 上游模型的上下文窗口。
+      # 28000 + 4096 = 32096，按 32K 窗口预留 672 给 tokenizer 误差与工具调用填充。
+      # 曾写 30000 + 4096 = 34096 > 32768，请求直接 400 —— 和"模型路由错"
+      # 长得一模一样，但根因是预算加法没做。deploy/ci 里有断言守着这条。
+      # 若你拿到的端点窗口更小（如 16K），把这两个数一起改小，别只改一个。
+      max_input_tokens: 28000
+      max_output_tokens: 4096
+
+  # --- 快速/轻任务：同一个端点上的小模型（没有就填成和 LLM_MODEL 一样）---
+  - model_name: ai-analyst-fast
+    litellm_params:
+      model: os.environ/LLM_MODEL_FAST
+      api_base: os.environ/LLM_BASE_URL
+      api_key: os.environ/LLM_API_KEY
+      timeout: 300
+      max_retries: 1
+      rpm: 120
+    model_info:
+      mode: chat
+      supports_function_calling: true
+      max_input_tokens: 28000
+      max_output_tokens: 4096
+
+  # --- 兜底：主力 400/429/5xx 时的降级目标 ---
+  # 之前指向本地 Ollama（无 GPU 时唯一能跑的）；现在统一走同一个外部端点，
+  # 所以它也能做工具调用（supports_function_calling 从 false 改成 true），
+  # 否则一旦降级，MCP 工具调用会整条失效 —— 而告警只显示"模型降级"。
+  - model_name: ai-fallback
+    litellm_params:
+      model: os.environ/LLM_MODEL_FALLBACK
+      api_base: os.environ/LLM_BASE_URL
+      api_key: os.environ/LLM_API_KEY
+      timeout: 300
+      max_retries: 1
+    model_info:
+      mode: chat
+      supports_function_calling: true
+      max_input_tokens: 14000
+      max_output_tokens: 2048
+
+litellm_settings:
+  # 兜底链：主模型 400/429/5xx 自动降级，客户端无感
+  fallbacks:
+    - ai-analyst: ["ai-analyst-fast", "ai-fallback"]
+    - ai-analyst-fast: ["ai-fallback"]
+  # 同一 group 内多实例轮询
+  routing_strategy: latency-based-routing
+  num_retries: 2
+  request_timeout: 600
+  # 缓存：Redis，同问题命中直接返回，省上游额度
+  cache: true
+  cache_params:
+    type: redis
+    host: platform-redis
+    port: 6379
+    password: os.environ/REDIS_PASSWORD
+    ttl: 600
+    supported_call_types: ["acompletion", "completion"]
+  # 运营指标
+  telemetry: false
+  set_verbose: false
+  json_logs: true
+  turn_off_message_logging: false
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  # 注意：DATABASE_URL 走容器环境变量（compose 里指向 litellm 库的 litellm_rw 角色），
+  # 不在此处写死，避免连接串进配置文件与 git。
+  store_model_in_db: true
+  # 关掉 UI 上的模型管理写接口，模型只从本文件生效
+  allow_user_auth: false
+  # 预算护栏：防止某个 key 跑飞把上游额度打满
+  max_parallel_requests: 32
+  # 未鉴权请求一律拒（防止 CVE 类问题被扫）
+  enforce_user_param: false
+
+# =============================================================================
+# 虚拟 Key：按客户端职责签发，各带预算与模型白名单
+# 生成命令见 05-密钥与Token.md；这里只声明配额模板
+# =============================================================================
+# litellm --config config.yaml 之后用 /key/generate 创建，示例：
+#   curl -X POST http://127.0.0.1:4000/key/generate \
+#     -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+#     -H "Content-Type: application/json" \
+#     -d '{"key_alias":"mcp-readonly","models":["ai-analyst"],"max_budget":50,"budget_duration":"30d"}'

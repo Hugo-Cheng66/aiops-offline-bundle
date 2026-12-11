@@ -1,0 +1,235 @@
+# =============================================================================
+# Part 2: Platform Stack (Open WebUI + Caddy + Optional LiteLLM / Postgres / Redis)
+#
+# Project name: aiops-platform (zero collision with Part 1 aiops-mcp)
+#
+# Two operating modes:
+#   Mode A (Default - Reuse your existing customized LiteLLM):
+#     bash scripts/deploy-platform.sh
+#     Starts ONLY open-webui + platform-caddy; connects directly to your existing
+#     LiteLLM via OPENAI_API_BASE_URL / OPENAI_API_KEY in .env.
+#
+#   Mode B (Full standalone stack with bundled LiteLLM + Postgres + Redis):
+#     bash scripts/deploy-platform.sh --with-litellm
+#     Also starts litellm:v1.84.2 + platform-postgres (litellm DB only) + platform-redis.
+# =============================================================================
+name: aiops-platform
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-restart: &restart unless-stopped
+
+services:
+  platform-caddy:
+    image: caddy:2.8.4-alpine
+    restart: *restart
+    logging: *default-logging
+    ports:
+      - "${PLATFORM_HTTPS_BIND:-0.0.0.0}:${PLATFORM_HTTPS_PORT:-8443}:8443"
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/certs:/etc/caddy/certs:ro
+      - platform_caddy_data:/data
+      - platform_caddy_config:/config
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      ACME_EMAIL: ${ACME_EMAIL:-ops@aiops-platform.local}
+    networks:
+      - platform_edge
+      - platform_app
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:2019/config/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 256M }
+        reservations: { cpus: "0.1", memory: 64M }
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.6.36
+    restart: *restart
+    logging: *default-logging
+    environment:
+      # Points to your existing customized LiteLLM by default; in --with-litellm mode
+      # set OPENAI_API_BASE_URL=http://litellm:4000/v1 and OPENAI_API_KEY=${LITELLM_MASTER_KEY}
+      OPENAI_API_BASE_URL: ${OPENAI_API_BASE_URL:-http://host-gateway:4000/v1}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-${LITELLM_MASTER_KEY:-}}
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY}
+      WEBUI_NAME: ${WEBUI_NAME:-AIOps CMDB Assistant}
+      ENABLE_OAUTH_SIGNUP: "false"
+      DEFAULT_USER_ROLE: "${DEFAULT_USER_ROLE:-pending}"
+      ENABLE_SIGNUP: "${ENABLE_SIGNUP:-false}"
+      ENABLE_PERSISTENT_CONFIG: "${ENABLE_PERSISTENT_CONFIG:-true}"
+      # Mandatory for air-gapped networks so startup never hangs fetching HuggingFace models
+      OFFLINE_MODE: "true"
+      RAG_EMBEDDING_MODEL_AUTO_UPDATE: "false"
+      HF_HUB_OFFLINE: "1"
+      ENABLE_RAG_WEB_SEARCH: "false"
+      # Trust internal CA bundle (Part 1 mcp-caddy CA + corporate CA)
+      SSL_CERT_FILE: ${WEBUI_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+      REQUESTS_CA_BUNDLE: ${WEBUI_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+    volumes:
+      - platform_openwebui_data:/app/backend/data
+      - ./ca:/opt/ca:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "host.containers.internal:host-gateway"
+    networks:
+      - platform_app
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 300s
+    deploy:
+      resources:
+        limits: { cpus: "2.0", memory: 4G }
+
+  # ---------------------------------------------------------------------------
+  # Optional bundled LiteLLM stack (--profile litellm)
+  # Skipped by default so your already-deployed customized LiteLLM is untouched.
+  # ---------------------------------------------------------------------------
+  platform-postgres:
+    profiles: ["litellm"]
+    image: postgres:16.4-alpine
+    restart: *restart
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: platform_admin
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_DB: postgres
+      PGDATA: /var/lib/postgresql/data/pgdata
+      LITELLM_DB_PASSWORD: ${LITELLM_DB_PASSWORD}
+    volumes:
+      - platform_pg_data:/var/lib/postgresql/data
+      - ./scripts/init-litellm-db.sh:/docker-entrypoint-initdb.d/10-init-litellm.sh:ro
+    networks:
+      - platform_pg
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d postgres &&
+          psql -U $${POSTGRES_USER} -d postgres -tAc
+          "SELECT 1 FROM pg_database WHERE datname='litellm'" | grep -q 1
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    deploy:
+      resources:
+        limits: { cpus: "1.5", memory: 2G }
+    shm_size: 256m
+
+  platform-redis:
+    profiles: ["litellm"]
+    image: redis:7.4.1-alpine
+    restart: *restart
+    logging: *default-logging
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --appendonly yes
+      --appendfsync everysec
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - platform_redis_data:/data
+    networks:
+      - platform_data
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 768M }
+
+  litellm:
+    profiles: ["litellm"]
+    image: ghcr.io/berriai/litellm:v1.84.2
+    restart: *restart
+    logging: *default-logging
+    depends_on:
+      platform-postgres:
+        condition: service_healthy
+      platform-redis:
+        condition: service_healthy
+    command:
+      - "--config"
+      - "/app/config/config.yaml"
+      - "--port"
+      - "4000"
+      - "--num_workers"
+      - "1"
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
+      DATABASE_URL: postgresql://litellm_rw:${LITELLM_DB_PASSWORD}@platform-postgres:5432/litellm
+      STORE_MODEL_IN_DB: "True"
+      REDIS_HOST: platform-redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      LITELLM_LOG: "INFO"
+      DISABLE_SPEND_LOGS: "False"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      LITELLM_TELEMETRY: "False"
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_MODEL_FAST: ${LLM_MODEL_FAST:-}
+      LLM_MODEL_FALLBACK: ${LLM_MODEL_FALLBACK:-}
+      SSL_CERT_FILE: ${LLM_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+      REQUESTS_CA_BUNDLE: ${LLM_CA_BUNDLE:-/etc/ssl/certs/ca-certificates.crt}
+    volumes:
+      - ./litellm/config.yaml:/app/config/config.yaml:ro
+      - ./ca:/opt/ca:ro
+    networks:
+      - platform_app
+      - platform_data
+      - platform_pg
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness',timeout=5).status==200 else 1)\""]
+      interval: 20s
+      timeout: 8s
+      retries: 8
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { cpus: "4.0", memory: 6G }
+        reservations: { cpus: "0.5", memory: 1G }
+
+volumes:
+  platform_caddy_data:
+  platform_caddy_config:
+  platform_openwebui_data:
+  platform_pg_data:
+  platform_redis_data:
+
+networks:
+  platform_edge:
+    name: aiops_platform_edge
+    driver: bridge
+  platform_app:
+    name: aiops_platform_app
+    driver: bridge
+    internal: false
+  platform_data:
+    name: aiops_platform_data
+    driver: bridge
+    internal: true
+  platform_pg:
+    name: aiops_platform_pg
+    driver: bridge
+    internal: true

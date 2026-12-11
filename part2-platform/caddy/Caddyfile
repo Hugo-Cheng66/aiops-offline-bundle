@@ -1,0 +1,30 @@
+# =============================================================================
+# Part 2 Platform Gateway (Caddy) - HTTPS reverse proxy for Open WebUI
+# =============================================================================
+{
+	local_certs
+	admin 127.0.0.1:2019
+	email {$ACME_EMAIL:ops@aiops-platform.local}
+	servers {
+		protocols h1 h2
+	}
+}
+
+:8443 {
+	tls /etc/caddy/certs/platform.crt /etc/caddy/certs/platform.key
+	encode zstd gzip
+
+	handle {
+		reverse_proxy open-webui:8080 {
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	log {
+		output file /data/access.log {
+			roll_size 20MB
+			roll_keep 10
+		}
+		format json
+	}
+}
